@@ -2,6 +2,8 @@
 #include <tflm_esp32.h>
 #include <eloquent_tinyml.h>
 #include "model_data.h"
+#include <Wire.h>
+#include <U8g2lib.h>
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEServer.h>
@@ -14,6 +16,16 @@
 //HEART RATE 
 #define HR_SERVICE_UUID "0000180D-0000-1000-8000-00805f9b34fb"
 #define HR_CHAR_UUID    "00002A37-0000-1000-8000-00805f9b34fb"
+
+
+#define VBAT_ADC_PIN  2    // GPIO2 — modifica se raw=0
+#define VEXT_PIN      36 
+
+
+
+
+// Use the Heltec variant OLED pins: SDA_OLED, SCL_OLED and RST_OLED
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, /* reset=*/ RST_OLED);
 
 BLECharacteristic *pHRCharacteristic;
 
@@ -151,6 +163,19 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 
+  // ── Vext: DEVE stare qui in setup, NON in loop ──
+  pinMode(VEXT_PIN, OUTPUT);
+  digitalWrite(VEXT_PIN, LOW);   // LOW = display ON sulla V4
+  delay(150);
+
+  // ── Display: inizializza UNA VOLTA SOLA ──
+  Wire.begin(SDA_OLED, SCL_OLED);
+  display.begin();
+  display.clearBuffer();
+  display.setFont(u8g2_font_ncenB08_tr);
+  display.drawStr(0, 12, "Avvio...");
+  display.sendBuffer();
+
   // BLE
   BLEDevice::init("Heltec32v4");
   BLEServer *pServer = BLEDevice::createServer();
@@ -165,25 +190,19 @@ void setup() {
   pCharacteristic->setValue("ECG ready");
   pService->start();
 
-
   BLEService *pHRService = pServer->createService(HR_SERVICE_UUID);
   pHRCharacteristic = pHRService->createCharacteristic(
-      HR_CHAR_UUID,
-      BLECharacteristic::PROPERTY_NOTIFY
-  );
+      HR_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   pHRCharacteristic->addDescriptor(new BLE2902());
   pHRService->start();
 
-
-
   BLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
-   BLEDevice::getAdvertising()->addServiceUUID(HR_SERVICE_UUID);
+  BLEDevice::getAdvertising()->addServiceUUID(HR_SERVICE_UUID);
   BLEDevice::getAdvertising()->setScanResponse(true);
   BLEDevice::startAdvertising();
-  Serial.println("BLE starting");
+  Serial.println("BLE avviato");
 
   // TFLite
-  // configure TF runtime
   tf.setNumInputs(N_INPUTS);
   tf.setNumOutputs(N_OUTPUTS);
   tf.resolver.AddFullyConnected();
@@ -205,66 +224,79 @@ void setup() {
   tf.resolver.AddRelu();
 
   if (!tf.begin(ecg_onnx2tf_out_ecg_static_float32_tflite).isOk()) {
-    Serial.println("Error INIT model: " + tf.exception.toString());
+    Serial.println("Errore modello: " + tf.exception.toString());
     while(1);
   }
-  Serial.println("Model OK");
+
+  display.clearBuffer();
+  display.drawStr(0, 12, "Modello OK");
+  display.sendBuffer();
+  Serial.println("Modello OK");
+}
+
+// ── updateDisplay: mostra batteria + stato ECG ──
+void updateDisplay(int percent, String stato) {
+  display.clearBuffer();
+  display.setFont(u8g2_font_ncenB08_tr);
+
+  String batStr = "Bat: " + String(percent) + "%";
+  display.drawStr(0, 12, batStr.c_str());
+  display.drawStr(0, 30, stato.c_str());
+  display.sendBuffer();
 }
 
 void loop() {
-  if (!deviceConnected) {
-    delay(500);
-    BLEDevice::startAdvertising();
-    return;
-  }
+  static int counter = 0;
 
-uint8_t bpm = 75; 
-  
-  // Crea l'array di 2 byte: [Flag, Valore]
-  uint8_t hrData[2] = {0x00, bpm};
-  
+  // ── Batteria ──
+  int raw     = analogRead(VBAT_ADC_PIN);
+  float voltage = (raw / 4095.0f) * 3.3f * 2.0f;
+  int percent   = constrain(
+      (int)((voltage - 3.3f) / (4.2f - 3.3f) * 100.0f), 0, 100);
+  Serial.printf("ADC raw=%d  voltage=%.3fV  bat=%d%%\n", raw, voltage, percent);
+
+  // ── HR ──
+  uint8_t hrData[2] = {0x00, 75};
   pHRCharacteristic->setValue(hrData, 2);
   pHRCharacteristic->notify();
-  const float THRESHOLD = 0.61165261f; 
-  
+
+  // ── Inferenza ──
+  const float THRESHOLD = 0.61165261f;
   float input[N_INPUTS];
-for (int i = 0; i < 300; i++) {
-    input[i] = 0.0f; // <--- QUI DEVI INSERIRE I DATI DEL TUO SENSORE ECG
-  }
+
+  for (int i = 0; i < 300; i++) input[i] = 0.0f;
+
+  float valori_rr[7] = {0.3f, 1.0f, 0.3f, 0.05f, 0.37f, 7.4f, 0.8f};
+  for (int i = 0; i < 7; i++)
+    input[300 + i] = normalizzaRR(valori_rr[i], i);
 
   float wav_feats[12];
-  computeWaveletFeatures(input, 300, wav_feats);   // input = ecg normalizzato
-  for (int i = 0; i < 12; i++) {
+  computeWaveletFeatures(input, 300, wav_feats);
+  for (int i = 0; i < 12; i++)
     input[307 + i] = wav_feats[i];
+
+  String stato = "---";
+  if (deviceConnected) {
+    if (!tf.predict(input).isOk()) {
+      Serial.println("Errore predict: " + tf.exception.toString());
+    } else {
+      float e0 = expf(tf.output(0));
+      float e1 = expf(tf.output(1));
+      float prob = e1 / (e0 + e1);
+      stato = prob >= THRESHOLD ? "ANOMALIA" : "NORMALE";
+      Serial.printf("prob=%.4f  %s\n", prob, stato.c_str());
+
+      if (prob >= THRESHOLD) {
+        pCharacteristic->setValue("A");
+        pCharacteristic->notify();
+      }
+    }
+  } else {
+    BLEDevice::startAdvertising();
   }
 
-  float valori_rr[7] = {0.3f, 1.0f, 0.3f, 0.05f, 0.37f, 7.4f, 0.8f}; 
-  for (int i = 0; i < 7; i++) {
-    input[300 + i] = normalizzaRR(valori_rr[i], i);
-  }
-
-
-  for (int i = 307; i < 319; i++) {
-    input[i] = 0.1f; 
-  }
-
-  if (!tf.predict(input).isOk()) {
-    Serial.println("Errore predict: " + tf.exception.toString());
-    delay(1000);
-    return;
-  }
-
-
-  float e0 = expf(tf.output(0));
-  float e1 = expf(tf.output(1));
-  float prob = e1 / (e0 + e1);
-
-
-  String msg = String(prob, 4) + (prob >= THRESHOLD ? "1" : "0");
-
-  pCharacteristic->setValue(prob >= THRESHOLD ? "A" : "N");
-  pCharacteristic->notify();
-  Serial.println(msg);
+  // ── Display: aggiorna ogni ciclo ──
+  updateDisplay(percent, stato);
 
   delay(1000);
 }
