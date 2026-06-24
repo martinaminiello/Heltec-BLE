@@ -18,16 +18,38 @@
 #define HR_CHAR_UUID    "00002A37-0000-1000-8000-00805f9b34fb"
 
 
-#define VBAT_ADC_PIN  2    // GPIO2 — modifica se raw=0
+
 #define VEXT_PIN      36 
 
 
+//#define GND_PIN GND
+//#define 3V3_PIN 3V3 alimentano e basta, non vanno inseriti
+#define ECG_OUTPUT 1
+#define LO_MINUS 2
+#define LO_PLUS 3
 
-
-// Use the Heltec variant OLED pins: SDA_OLED, SCL_OLED and RST_OLED
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, /* reset=*/ RST_OLED);
+#define BUFFER_SIZE 300
+float ecgBuffer[BUFFER_SIZE];
+int bufferIndex = 0;
+bool bufferPronto = false;
+unsigned long ultimoCampionamento = 0;
+const unsigned long intervalloCampionamento = 2778;
 
 BLECharacteristic *pHRCharacteristic;
+
+// If set to 1, suppress all non-numeric serial logs so the Serial Plotter
+// receives only numeric sample lines. Set to 0 to re-enable debug logs.
+#ifndef SERIAL_PLOTTER_MODE
+#define SERIAL_PLOTTER_MODE 0
+#endif
+
+#if SERIAL_PLOTTER_MODE
+#define LOG(x)       do {} while(0)
+#define LOGF(...)    do {} while(0)
+#else
+#define LOG(x)       Serial.println(x)
+#define LOGF(...)    Serial.printf(__VA_ARGS__)
+#endif
 
 
 // 3 input: ecg(300) + rr(7) + wav(12) = 319 
@@ -42,7 +64,8 @@ using Eloquent::TF::Sequential;
 Sequential<20, ARENA_BYTES> tf;
 
 BLECharacteristic *pCharacteristic;
-bool deviceConnected = false;
+volatile bool deviceConnected = false;
+BLEServer *pServer;
 
 // ─── db4 filtri (coefficienti standard) ───────────────────
 // mode='reflect' come in Python
@@ -150,8 +173,9 @@ static void computeWaveletFeatures(const float* ecg, int ecgLen,
 }
 
 class MyServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* pServer)    { deviceConnected = true;  }
-  void onDisconnect(BLEServer* pServer) { deviceConnected = false; }
+public:
+  void onConnect(BLEServer* pServer)    { deviceConnected = true;  LOG("BLE: client connesso"); }
+  void onDisconnect(BLEServer* pServer) { deviceConnected = false; LOG("BLE: client disconnesso"); }
 };
 const float rr_mu[7] = {0.31610009, 1.02789676, 0.30131691, 0.04967773, 0.37692913, 7.42008733, 0.80634701};
 const float rr_std[7] = {0.10393605, 0.13668924, 0.09733908, 0.09919710, 0.13145446, 1.54825389, 0.16429057};
@@ -159,26 +183,52 @@ float normalizzaRR(float valore, int indice) {
   return (valore - rr_mu[indice]) / rr_std[indice];
 }
 
+// ─── Task inferenza sul Core 0 (il loop() gira sul Core 1) ───
+TaskHandle_t inferenzaTask = NULL;
+volatile bool inferenzaInCorso = false;
+float inputSnapshot[319];  // copia del buffer per l'inferenza
+
+void taskInferenza(void* param) {
+  for (;;) {
+    // Attende il segnale senza bloccare il core 1
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    
+    inferenzaInCorso = true;
+
+    const float THRESHOLD = 0.61165261f;
+
+    // Wavelet sul snapshot (già copiato prima del notify)
+    float wav_feats[12];
+    computeWaveletFeatures(inputSnapshot, 300, wav_feats);
+    for (int i = 0; i < 12; i++)
+      inputSnapshot[307 + i] = wav_feats[i];
+
+    if (tf.predict(inputSnapshot).isOk()) {
+      float e0 = expf(tf.output(0));
+      float e1 = expf(tf.output(1));
+      float prob = e1 / (e0 + e1);
+
+      if (deviceConnected) {
+        pCharacteristic->setValue(prob >= THRESHOLD ? "A" : "N");
+        pCharacteristic->notify();
+      }
+        LOGF("prob=%.4f  %s\n", prob, prob >= THRESHOLD ? "ANOMALIA" : "NORMALE");
+        LOG(String("STATO: ") + String(prob >= THRESHOLD ? "ANOMALIA" : "NORMALE"));
+    }
+
+    inferenzaInCorso = false;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
 
-  // ── Vext: DEVE stare qui in setup, NON in loop ──
-  pinMode(VEXT_PIN, OUTPUT);
-  digitalWrite(VEXT_PIN, LOW);   // LOW = display ON sulla V4
-  delay(150);
 
-  // ── Display: inizializza UNA VOLTA SOLA ──
-  Wire.begin(SDA_OLED, SCL_OLED);
-  display.begin();
-  display.clearBuffer();
-  display.setFont(u8g2_font_ncenB08_tr);
-  display.drawStr(0, 12, "Avvio...");
-  display.sendBuffer();
 
   // BLE
   BLEDevice::init("Heltec32v4");
-  BLEServer *pServer = BLEDevice::createServer();
+  pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
   BLEService *pService = pServer->createService(SERVICE_UUID);
   pCharacteristic = pService->createCharacteristic(
@@ -187,6 +237,7 @@ void setup() {
       BLECharacteristic::PROPERTY_WRITE |
       BLECharacteristic::PROPERTY_NOTIFY
   );
+  pCharacteristic->addDescriptor(new BLE2902());
   pCharacteristic->setValue("ECG ready");
   pService->start();
 
@@ -200,7 +251,7 @@ void setup() {
   BLEDevice::getAdvertising()->addServiceUUID(HR_SERVICE_UUID);
   BLEDevice::getAdvertising()->setScanResponse(true);
   BLEDevice::startAdvertising();
-  Serial.println("BLE avviato");
+
 
   // TFLite
   tf.setNumInputs(N_INPUTS);
@@ -224,79 +275,73 @@ void setup() {
   tf.resolver.AddRelu();
 
   if (!tf.begin(ecg_onnx2tf_out_ecg_static_float32_tflite).isOk()) {
-    Serial.println("Errore modello: " + tf.exception.toString());
+    LOG("Errore modello: " + tf.exception.toString());
     while(1);
   }
 
-  display.clearBuffer();
-  display.drawStr(0, 12, "Modello OK");
-  display.sendBuffer();
-  Serial.println("Modello OK");
+
+  LOG("Modello OK");
+  xTaskCreatePinnedToCore(
+    taskInferenza,     // Nome della funzione del task
+    "TaskInferenza",   // Nome mnemonico per il sistema
+    8192,              // Dimensione dello Stack (8KB per dare spazio a TF Lite)
+    NULL,              // Parametri da passare al task
+    1,                 // Priorità del task
+    &inferenzaTask,    // Puntatore al Task Handle
+    0                  // <--- PINNED TO CORE 0 (Gira sul nucleo opposto al loop)
+  );
+
+  ultimoCampionamento = micros(); 
+
 }
 
-// ── updateDisplay: mostra batteria + stato ECG ──
-void updateDisplay(int percent, String stato) {
-  display.clearBuffer();
-  display.setFont(u8g2_font_ncenB08_tr);
 
-  String batStr = "Bat: " + String(percent) + "%";
-  display.drawStr(0, 12, batStr.c_str());
-  display.drawStr(0, 30, stato.c_str());
-  display.sendBuffer();
-}
 
 void loop() {
-  static int counter = 0;
+  static int contatoreStampa = 0;
 
-  // ── Batteria ──
-  int raw     = analogRead(VBAT_ADC_PIN);
-  float voltage = (raw / 4095.0f) * 3.3f * 2.0f;
-  int percent   = constrain(
-      (int)((voltage - 3.3f) / (4.2f - 3.3f) * 100.0f), 0, 100);
-  Serial.printf("ADC raw=%d  voltage=%.3fV  bat=%d%%\n", raw, voltage, percent);
+  // ─── Campionamento a 360Hz — NON viene mai bloccato ───
+  if (micros() - ultimoCampionamento >= intervalloCampionamento) {
+    ultimoCampionamento = micros();
 
-  // ── HR ──
-  uint8_t hrData[2] = {0x00, 75};
-  pHRCharacteristic->setValue(hrData, 2);
-  pHRCharacteristic->notify();
+    int valoreGrezzo = analogRead(ECG_OUTPUT);
 
-  // ── Inferenza ──
-  const float THRESHOLD = 0.61165261f;
-  float input[N_INPUTS];
-
-  for (int i = 0; i < 300; i++) input[i] = 0.0f;
-
-  float valori_rr[7] = {0.3f, 1.0f, 0.3f, 0.05f, 0.37f, 7.4f, 0.8f};
-  for (int i = 0; i < 7; i++)
-    input[300 + i] = normalizzaRR(valori_rr[i], i);
-
-  float wav_feats[12];
-  computeWaveletFeatures(input, 300, wav_feats);
-  for (int i = 0; i < 12; i++)
-    input[307 + i] = wav_feats[i];
-
-  String stato = "---";
-  if (deviceConnected) {
-    if (!tf.predict(input).isOk()) {
-      Serial.println("Errore predict: " + tf.exception.toString());
-    } else {
-      float e0 = expf(tf.output(0));
-      float e1 = expf(tf.output(1));
-      float prob = e1 / (e0 + e1);
-      stato = prob >= THRESHOLD ? "ANOMALIA" : "NORMALE";
-      Serial.printf("prob=%.4f  %s\n", prob, stato.c_str());
-
-      if (prob >= THRESHOLD) {
-        pCharacteristic->setValue("A");
-        pCharacteristic->notify();
-      }
+    // Lead-off check
+    if (valoreGrezzo == 0 || valoreGrezzo == 4095) {
+      valoreGrezzo = (bufferIndex > 0)
+        ? (int)(ecgBuffer[bufferIndex-1] * 2048.0f + 2048.0f)
+        : 2048;
     }
-  } else {
-    BLEDevice::startAdvertising();
+
+    float letturaCorrente = (valoreGrezzo - 2048.0f) / 2048.0f;
+
+    contatoreStampa++;
+    if (contatoreStampa >= 14) {
+      Serial.println(valoreGrezzo);
+      contatoreStampa = 0;
+    }
+
+    ecgBuffer[bufferIndex] = letturaCorrente;
+    bufferIndex++;
+
+    if (bufferIndex >= BUFFER_SIZE) {
+      bufferIndex = 0;
+
+      // Lancia inferenza SOLO se il task precedente è finito
+      if (!inferenzaInCorso && inferenzaTask != NULL) {
+        // Copia buffer + RR nel snapshot (veloce, non blocca)
+        memcpy(inputSnapshot, ecgBuffer, 300 * sizeof(float));
+        float valori_rr[7] = {0.3f, 1.0f, 0.3f, 0.05f, 0.37f, 7.4f, 0.8f};
+        for (int i = 0; i < 7; i++)
+          inputSnapshot[300 + i] = normalizzaRR(valori_rr[i], i);
+        // wav_feats calcolate nel task, non qui
+
+        // Sveglia il task inferenza
+        xTaskNotifyGive(inferenzaTask);
+      }
+
+      if (!deviceConnected)
+        BLEDevice::startAdvertising();
+    }
   }
-
-  // ── Display: aggiorna ogni ciclo ──
-  updateDisplay(percent, stato);
-
-  delay(1000);
 }
