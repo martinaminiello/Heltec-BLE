@@ -331,21 +331,32 @@ void setup() {
   BLEDevice::init("Heltec32v4");
   BLEDevice::setMTU(247);
 
+  // ─── AGGIUNTA: SICUREZZA "JUST WORKS" (Cifratura senza PIN) ───
+  BLESecurity *pSecurity = new BLESecurity();
+  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND); // Richiede l'accoppiamento per salvare la chiave
+  pSecurity->setCapability(ESP_IO_CAP_NONE);          // Nessun display/tastiera -> Salta il PIN manuale
+
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
 
   BLEService *pService = pServer->createService(SERVICE_UUID);
 
+  // Caratteristica Standard con permessi crittografati obbligatori
   pCharacteristic = pService->createCharacteristic(
       CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ  |
       BLECharacteristic::PROPERTY_WRITE |
       BLECharacteristic::PROPERTY_NOTIFY);
+  // NOTA: Richiede la cifratura sia in lettura che in scrittura
+  pCharacteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
   pCharacteristic->addDescriptor(new BLE2902());
 
+  // Canale dati RAW protetto da crittografia
   pRawCharacteristic = pService->createCharacteristic(
       ECG_RAW_UUID,
       BLECharacteristic::PROPERTY_NOTIFY);
+  // NOTA: Protegge il flusso dei dati RAW dell'ECG
+  pRawCharacteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
   pRawCharacteristic->addDescriptor(new BLE2902());
 
   pService->start();
@@ -360,7 +371,6 @@ void setup() {
   ringBuffer    = (float*)malloc(sizeof(float) * PRE_SAMPLES);
   anomalyBuffer = (float*)malloc(sizeof(float) * ANOMALY_TOTAL);
   if (!ringBuffer || !anomalyBuffer) Serial.println("MALLOC FAILED!");
-
   // TFLite
   tf.setNumInputs(N_INPUTS);
   tf.setNumOutputs(N_OUTPUTS);
