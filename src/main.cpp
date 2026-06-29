@@ -39,7 +39,7 @@
 #define ANOMALY_TOTAL   (PRE_SAMPLES + POST_SAMPLES)
 
 // ─── BLE ON-DEMAND ────────────────────────────────────────
-#define BLE_TIMEOUT_MS  30000   // 30s di tolleranza per la connessione
+#define BLE_TIMEOUT_MS  30000   // 30s 
 
 typedef enum { BLE_OFF, BLE_ADVERTISING, BLE_CONNECTED } BleState;
 volatile BleState bleState      = BLE_OFF;
@@ -169,27 +169,27 @@ void bleOn() {
   BLEDevice::startAdvertising();
   bleState     = BLE_ADVERTISING;
   bleStartTime = millis();
-  Serial.println("BLE: advertising avviato");
+  Serial.println("BLE: Advertising");
 }
 
 void bleOff() {
   if (bleState == BLE_OFF) return;
   bleShuttingDown = true;          
 
-  // Se c'è un client connesso, forza la disconnessione prima di spegnere
+
   if (pServer && bleState == BLE_CONNECTED) {
     uint32_t connId = pServer->getConnId();
     pServer->disconnect(connId);
-    delay(200); // Piccolo break per far elaborare il distacco all'antenna
+    delay(200); 
   }
 
   BLEDevice::stopAdvertising();
   bleState        = BLE_OFF;
   bleShuttingDown = false;
-  Serial.println("BLE: Radio spenta con successo.");
+  Serial.println("BLE turned off.");
 }
 
-// ─── ANOMALIA ─────────────────────────────────────────────
+// ─── ANOMALY ─────────────────────────────────────────────
 void anomalyCapture() {
   if (capturingPost || anomalyReady) return;
   anomalySent      = false;
@@ -205,7 +205,7 @@ void sendAnomalyBLE() {
   if (bleState != BLE_CONNECTED) return;
   if (!pRawCharacteristic) return;
 
-  // RITARDO STRATEGICO VITALI: Permette a React Native di fare "startNotification"
+
   delay(1200); 
 
   anomalySent = true; 
@@ -220,15 +220,15 @@ void sendAnomalyBLE() {
   }
   zscoreNorm(anomalyBuffer, ANOMALY_TOTAL, norm);
 
- // Portiamo a 20 float (80 byte): perfetto per evitare frammentazioni nello stack Android
+
   const int FPP = 5; 
   uint8_t pkt[FPP * 4];
   
-  Serial.printf("Inizio ciclo di trasmissione di %d punti...\n", ANOMALY_TOTAL);
+  Serial.printf("Starting trasmission of %d points...\n", ANOMALY_TOTAL);
 
   for (int i = 0; i < ANOMALY_TOTAL; i += FPP) {
     if (bleState != BLE_CONNECTED) {
-      Serial.println("Connessione persa durante l'invio!");
+      Serial.println("Connection lost during sending!");
       break; 
     }
 
@@ -240,28 +240,27 @@ void sendAnomalyBLE() {
     pRawCharacteristic->setValue(pkt, c * 4);
     pRawCharacteristic->notify();
     
-    // 3 millisecondi bastano per pacchetti così piccoli
+    
     delay(3); 
   }
   anomalyReady = false;
   free(norm);
 
-  Serial.printf("Tempo totale di invio = %lu ms\n", millis() - t0);
+  Serial.printf("TOT time for sending = %lu ms\n", millis() - t0);
   
-  // Diamo il tempo all'ultimo pacchetto di essere trasmesso via etere, poi uccidiamo la radio
+
   delay(500);   
   bleOff();     
 }
 
 // ─── BLE CALLBACKS ────────────────────────────────────────
-class MyServerCallbacks : public BLEServerCallbacks {
+class ConnectDisconnectCallbacks : public BLEServerCallbacks {
 public:
   void onConnect(BLEServer*) {
     bleState = BLE_CONNECTED;
-    Serial.println("BLE connesso!");
+    Serial.println("BLE connected!");
     
-    // Non svegliamo più il task all'istante zero. 
-    // Diamo 1 secondo di tempo a React Native per registrare i listener delle notifiche.
+  
     if (anomalyReady && bleSendTask) {
       xTaskNotifyGive(bleSendTask);
     }
@@ -269,11 +268,11 @@ public:
   void onDisconnect(BLEServer*) {
     if (bleShuttingDown) return;
     bleState = BLE_OFF;
-    Serial.println("BLE disconnesso inaspettatamente");
+    Serial.println("BLE disconnected!");
   }
 };
 
-// ─── TASK INFERENZA ───────────────────────────────────────
+// ─── TASK Model ───────────────────────────────────────
 void taskInferenza(void* param) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -294,7 +293,7 @@ void taskInferenza(void* param) {
         pCharacteristic->setValue(isAnom ? "A" : "N");
         pCharacteristic->notify();
       }
-      Serial.printf("prob=%.4f  %s\n", prob, isAnom ? "ANOMALIA" : "NORMALE");
+      Serial.printf("prob=%.4f  %s\n", prob, isAnom ? "ANOMALOUS" : "NORMAL");
       if (isAnom) anomalyCapture();
     }
     inferenzaInCorso = false;
@@ -308,7 +307,7 @@ void taskBleSend(void* param) {
   }
 }
 
-// ─── SETUP ────────────────────────────────────────────────
+
 void setup() {
   Serial.begin(115200);
 
@@ -331,31 +330,31 @@ void setup() {
   BLEDevice::init("Heltec32v4");
   BLEDevice::setMTU(247);
 
-  // ─── AGGIUNTA: SICUREZZA "JUST WORKS" (Cifratura senza PIN) ───
+  
   BLESecurity *pSecurity = new BLESecurity();
-  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND); // Richiede l'accoppiamento per salvare la chiave
-  pSecurity->setCapability(ESP_IO_CAP_NONE);          // Nessun display/tastiera -> Salta il PIN manuale
+  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND); 
+  pSecurity->setCapability(ESP_IO_CAP_NONE);         
 
   pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new MyServerCallbacks());
+  pServer->setCallbacks(new ConnectDisconnectCallbacks());
 
   BLEService *pService = pServer->createService(SERVICE_UUID);
 
-  // Caratteristica Standard con permessi crittografati obbligatori
+
   pCharacteristic = pService->createCharacteristic(
       CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ  |
       BLECharacteristic::PROPERTY_WRITE |
       BLECharacteristic::PROPERTY_NOTIFY);
-  // NOTA: Richiede la cifratura sia in lettura che in scrittura
+
   pCharacteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
   pCharacteristic->addDescriptor(new BLE2902());
 
-  // Canale dati RAW protetto da crittografia
+
   pRawCharacteristic = pService->createCharacteristic(
       ECG_RAW_UUID,
       BLECharacteristic::PROPERTY_NOTIFY);
-  // NOTA: Protegge il flusso dei dati RAW dell'ECG
+
   pRawCharacteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
   pRawCharacteristic->addDescriptor(new BLE2902());
 
@@ -384,28 +383,36 @@ void setup() {
   tf.resolver.AddSum();            tf.resolver.AddConcatenation();
   tf.resolver.AddRelu();
   if (!tf.begin(ecg_onnx2tf_out_ecg_static_float32_tflite).isOk()) {
-    Serial.println("Errore modello");
+    Serial.println("Error model");
     while (1);
   }
-  Serial.println("Modello OK — Standby On-Demand pronto.");
+  Serial.println("Model OK.");
 
   xTaskCreatePinnedToCore(taskInferenza, "TaskInferenza", 8192, NULL, 1, &inferenzaTask, 0);
   xTaskCreatePinnedToCore(taskBleSend,   "TaskBleSend",   8192, NULL, 1, &bleSendTask,   0);
   lastSampling = micros();
 }
 
-// ─── LOOP ─────────────────────────────────────────────────
+
 void loop() {
   static uint32_t lastDisplay = 0;
   static int      lastSample  = 2048;
   static int      sampleDecim = 0;
+      // Trigger R peak e  AI
+    static float preBuffer[150] = {0};
+    static int   preIndex       = 0;
+    static bool  triggered      = false;
+    static int   recordPos      = 0;
+    static unsigned long lastPeakTime  = 0;
+    static float rr_intervals[4]       = {1.0f, 1.0f, 1.0f, 1.0f};
 
-  // Display a 20 Hz (ogni 50 ms)
+  // Display 20 Hz (each 50 ms)
   if (millis() - lastDisplay >= 50) {
     lastDisplay = millis();
     u8g2.clearBuffer();
 
     if (digitalRead(LO_MINUS_PIN) || digitalRead(LO_PLUS_PIN)) {
+      triggered = false;
       u8g2.setFont(u8g2_font_6x10_tf);
       u8g2.drawStr(25, 12, "CHECK PADS");
     }
@@ -425,7 +432,7 @@ void loop() {
     u8g2.sendBuffer();
   }
 
-  // Campionamento deterministico a 360 Hz
+  // Sampling 360 Hz
   while (micros() - lastSampling >= samplingInterval) {
     lastSampling = micros();
 
@@ -434,13 +441,14 @@ void loop() {
       currentSample = lastSample;
     lastSample = currentSample;
 
+    //reduces Hz to show on monitor which is too little to be updated 360 times a s
     if (++sampleDecim >= displayDecimation) {
       sampleDecim = 0;
       int yPixel = 63 - ((currentSample * 63) / 4095);
       waveBuffer[writeIndex] = constrain(yPixel, 2, 62);
       writeIndex = (writeIndex + 1) % 128;
     }
-
+  //last beats
     if (ringBuffer) {
       ringBuffer[ringHead] = (float)currentSample;
       ringHead = (ringHead + 1) % PRE_SAMPLES;
@@ -451,25 +459,19 @@ void loop() {
       if (anomalyIndex >= ANOMALY_TOTAL) {
         anomalyReady  = true;
         capturingPost = false;
-        bleOn(); // Avvia la finestra di visibilità per accoppiamento app
-        Serial.printf("Anomalia pronta per la trasmissione: %lu ms\n", millis());
+        bleOn(); 
+        Serial.printf("Anomaly ready for transmission: %lu ms\n", millis());
       }
     }
 
-    // Trigger R-peak e inferenza AI
-    static float preBuffer[150] = {0};
-    static int   preIndex       = 0;
-    static bool  triggered      = false;
-    static int   recordPos      = 0;
-    static unsigned long lastPeakTime  = 0;
-    static float rr_intervals[4]       = {1.0f, 1.0f, 1.0f, 1.0f};
 
+  // triggered= found R peak
     if (!triggered) {
       preBuffer[preIndex] = (float)currentSample;
       preIndex = (preIndex + 1) % 150;
     }
 
-    if (!triggered && currentSample > 2500 && (millis() - lastPeakTime) > 250) {
+    if (!triggered && currentSample > 1900 && (millis() - lastPeakTime) > 250) {
       unsigned long now = millis();
       float rr_s = (lastPeakTime != 0) ? (now - lastPeakTime) / 1000.0f : 0.0f;
       lastPeakTime = now;
@@ -524,22 +526,22 @@ void loop() {
       }
     }
 
-    // Gestione Timeout dell'advertising se l'app non si aggancia
+   
     if (bleState == BLE_ADVERTISING && millis() - bleStartTime > BLE_TIMEOUT_MS) {
-      Serial.println("Nessun dispositivo connesso nel tempo limite. Spegnimento BLE.");
+      Serial.println("No client connected. Disconnecting BLE.");
       bleOff();
       anomalyReady    = false; 
       anomalySent     = false;
     }
 
-    // Pulsante manuale
+    // manual button
     static int btnPrev = HIGH;
     int btn = digitalRead(BUTTON_PIN);
     if (btnPrev == HIGH && btn == LOW) {
-      Serial.println("Pulsante: cattura manuale richiesta");
+      Serial.println("Button for manual capture pushed.");
       anomalyCapture();
     }
     btnPrev = btn;
 
-  } // fine while samplingInterval
-} // fine loop
+  } 
+} 
