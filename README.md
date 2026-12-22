@@ -1,3 +1,3 @@
 # Heart Monitor
 
-![app_1](app_1.jpeg) 
+![app_1](Heltec.jpeg) 
